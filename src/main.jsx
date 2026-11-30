@@ -23,19 +23,36 @@ import {
 } from 'lucide-react';
 import './style.css';
 
-const DEVNET_ENDPOINT = 'https://api.devnet.solana.com';
+const NETWORKS = {
+  devnet: {
+    label: 'Devnet',
+    endpoint: 'https://api.devnet.solana.com',
+    explorer: 'devnet'
+  },
+'mainnet-beta': {
+  label: 'Mainnet',
+  endpoint: '/api/solana',
+  explorer: 'mainnet-beta'
+}
+};
+
 const STORAGE_KEY = 'sollaunch-records';
 const SCAN_LIMIT = 50;
 const RPC_RETRY_LIMIT = 5;
 const RPC_BASE_DELAY = 1500;
 
 const shorten = s => s ? `${s.slice(0, 5)}...${s.slice(-5)}` : '';
+const recordKey = r => `${r.cluster || 'devnet'}:${r.mint}`;
 
 const explorer = (sig, cluster = 'devnet') =>
-  `https://explorer.solana.com/tx/${sig}?cluster=${cluster}`;
+  cluster === 'mainnet-beta'
+    ? `https://explorer.solana.com/tx/${sig}`
+    : `https://explorer.solana.com/tx/${sig}?cluster=devnet`;
 
 const mintExplorer = (mint, cluster = 'devnet') =>
-  `https://explorer.solana.com/address/${mint}?cluster=${cluster}`;
+  cluster === 'mainnet-beta'
+    ? `https://explorer.solana.com/address/${mint}`
+    : `https://explorer.solana.com/address/${mint}?cluster=devnet`;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -55,20 +72,17 @@ async function rpcWithRetry(task, label = 'RPC 请求') {
       return await task();
     } catch (error) {
       lastError = error;
-
       if (!isRateLimitError(error) || attempt === RPC_RETRY_LIMIT - 1) {
         throw error;
       }
 
       const delay = Math.min(
-        RPC_BASE_DELAY * Math.pow(2, attempt),
-        20000
+        RPC_BASE_DELAY * Math.pow(2, attempt), 20000
       ) + Math.floor(Math.random() * 800);
 
       console.warn(
         `${label}触发 RPC 限流，第 ${attempt + 1} 次重试，等待 ${delay}ms`
       );
-
       await sleep(delay);
     }
   }
@@ -101,9 +115,7 @@ function cleanMetadataText(value) {
 
 function readMetadataJson(json) {
   const extensions = json?.extensions &&
-    typeof json.extensions === 'object'
-    ? json.extensions
-    : {};
+    typeof json.extensions === 'object' ? json.extensions : {};
 
   return {
     name: cleanMetadataText(json?.name),
@@ -120,6 +132,27 @@ function readMetadataJson(json) {
 }
 
 function App() {
+  const [network, setNetwork] = useState(() => {
+    const saved = localStorage.getItem('sollaunch-network');
+    return saved === 'mainnet-beta' ? 'mainnet-beta' : 'devnet';
+  });
+
+  const cluster = network;
+  const endpoint = NETWORKS[cluster].endpoint;
+
+  const connections = useMemo(() => ({
+    devnet: new Connection(NETWORKS.devnet.endpoint, 'confirmed', {
+      commitment: 'confirmed',
+      confirmTransactionInitialTimeout: 60000
+    }),
+    'mainnet-beta': new Connection(NETWORKS['mainnet-beta'].endpoint, 'confirmed', {
+      commitment: 'confirmed',
+      confirmTransactionInitialTimeout: 60000
+    })
+  }), []);
+
+  const connection = connections[cluster];
+
   const [wallet, setWallet] = useState(null);
   const [balance, setBalance] = useState(null);
   const [tab, setTab] = useState('create');
@@ -158,20 +191,16 @@ function App() {
   const [records, setRecords] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-      return Array.isArray(saved) ? saved : [];
+      return Array.isArray(saved)
+        ? saved.map(r => ({...r, cluster: r.cluster || 'devnet'}))
+        : [];
     } catch {
       return [];
     }
   });
 
-  const cluster = 'devnet';
-
-  const connection = useMemo(
-    () => new Connection(DEVNET_ENDPOINT, 'confirmed', {
-      commitment: 'confirmed',
-      confirmTransactionInitialTimeout: 60000
-    }),
-    []
+  const visibleRecords = records.filter(r =>
+    (r.cluster || 'devnet') === cluster
   );
 
   useEffect(() => {
@@ -181,6 +210,25 @@ function App() {
       setError('浏览器本地存储失败，请保存 Mint 地址，避免记录丢失。');
     }
   }, [records]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('sollaunch-network', cluster);
+    } catch {}
+    setBalance(null);
+    setStatus('');
+    setError('');
+    setResult(null);
+    setScanProgress('');
+  }, [cluster]);
+
+  function getConnection(recordCluster = cluster) {
+    return connections[recordCluster] || connections.devnet;
+  }
+
+  function getEndpoint(recordCluster = cluster) {
+    return NETWORKS[recordCluster]?.endpoint || NETWORKS.devnet.endpoint;
+  }
 
   function getProvider() {
     const provider = window.solana;
@@ -200,9 +248,9 @@ function App() {
     }
   }
 
-  async function getFreshBlockhash() {
+  async function getFreshBlockhash(conn = connection) {
     return rpcWithRetry(
-      () => connection.getLatestBlockhashAndContext('confirmed'),
+      () => conn.getLatestBlockhashAndContext('confirmed'),
       '获取最新区块哈希'
     );
   }
@@ -210,7 +258,7 @@ function App() {
   function saveRecord(record) {
     setRecords(prev => [
       record,
-      ...prev.filter(item => item.mint !== record.mint)
+      ...prev.filter(item => recordKey(item) !== recordKey(record))
     ].slice(0, 500));
   }
 
@@ -219,14 +267,15 @@ function App() {
       const map = new Map();
 
       for (const item of prev) {
-        if (item?.mint) map.set(item.mint, item);
+        if (item?.mint) map.set(recordKey(item), item);
       }
 
       for (const found of foundRecords) {
         if (!found?.mint) continue;
-        const old = map.get(found.mint) || {};
+        const key = recordKey(found);
+        const old = map.get(key) || {};
 
-        map.set(found.mint, {
+        map.set(key, {
           ...old,
           ...found,
           name: old.name && old.name !== found.mint.slice(0, 8)
@@ -259,24 +308,18 @@ function App() {
 
     const isSpl = programId === TOKEN_PROGRAM_ID.toBase58();
     const is2022 = programId === TOKEN_2022_PROGRAM_ID.toBase58();
-
     if (!isSpl && !is2022) return null;
 
     const parsed = instruction.parsed;
     const type = String(parsed?.type || '').toLowerCase();
-
-    if (type !== 'initializemint' && type !== 'initializemint2') {
-      return null;
-    }
+    if (type !== 'initializemint' && type !== 'initializemint2') return null;
 
     const info = parsed?.info || {};
     let mint = info.mint;
 
     if (!mint && Array.isArray(instruction.accounts)) {
-      mint = instruction.accounts[0]?.toString?.() ||
-        instruction.accounts[0];
+      mint = instruction.accounts[0]?.toString?.() || instruction.accounts[0];
     }
-
     if (!mint) return null;
 
     try {
@@ -303,7 +346,7 @@ function App() {
       standard: is2022 ? '2022' : 'spl',
       mint,
       signature: transaction.__signature || '',
-      cluster: 'devnet',
+      cluster,
       mintConfirmed: true,
       metadataCreated: false,
       authoritiesHandled: false,
@@ -318,12 +361,11 @@ function App() {
       setError('请先连接 Phantom 钱包。');
       return;
     }
-
     if (scanLock.current) return;
 
     scanLock.current = true;
     setScanningHistory(true);
-    setScanProgress('正在获取最近 50 笔钱包历史...');
+    setScanProgress(`正在扫描 ${NETWORKS[cluster].label} 最近 50 笔钱包历史...`);
     setError('');
     setStatus('');
 
@@ -332,9 +374,7 @@ function App() {
 
       const signatures = await rpcWithRetry(
         () => connection.getSignaturesForAddress(
-          targetWallet,
-          {limit: SCAN_LIMIT},
-          'confirmed'
+          targetWallet, {limit: SCAN_LIMIT}, 'confirmed'
         ),
         '获取钱包历史'
       );
@@ -373,11 +413,8 @@ function App() {
 
             for (const instruction of instructions) {
               const found = extractMintFromInstruction(
-                instruction,
-                txWithSignature,
-                walletAddress
+                instruction, txWithSignature, walletAddress
               );
-
               if (found) recovered.set(found.mint, found);
             }
           }
@@ -386,9 +423,7 @@ function App() {
         }
 
         completed++;
-        setScanProgress(
-          `正在扫描历史交易：${completed} / ${signatures.length}`
-        );
+        setScanProgress(`正在扫描历史交易：${completed} / ${signatures.length}`);
         await sleep(500);
       }
 
@@ -397,7 +432,7 @@ function App() {
       if (foundRecords.length) {
         mergeRecoveredRecords(foundRecords);
         setScanProgress(
-          `扫描完成：找到 ${foundRecords.length} 个 Mint，已合并到 My Tokens。`
+          `扫描完成：找到 ${foundRecords.length} 个 Mint，已合并到当前网络的 My Tokens。`
         );
         setStatus(`链上恢复完成，找到 ${foundRecords.length} 个代币。`);
       } else {
@@ -430,26 +465,42 @@ function App() {
 
         setWallet(response.publicKey);
 
-        try {
-          const lamports = await rpcWithRetry(
-            () => connection.getBalance(response.publicKey, 'confirmed'),
-            '查询钱包余额'
-          );
-          if (active) setBalance(lamports / LAMPORTS_PER_SOL);
-        } catch (e) {
-          console.warn('余额查询失败：', e);
-        }
+        const lamports = await rpcWithRetry(
+          () => connection.getBalance(response.publicKey, 'confirmed'),
+          '查询钱包余额'
+        );
+        if (active) setBalance(lamports / LAMPORTS_PER_SOL);
       } catch {
         // 用户未授权自动连接时不提示错误
       }
     }
 
     restoreWallet();
-
-    return () => {
-      active = false;
-    };
+    return () => { active = false; };
   }, [connection]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function updateBalance() {
+      if (!wallet) {
+        setBalance(null);
+        return;
+      }
+      try {
+        const lamports = await rpcWithRetry(
+          () => connection.getBalance(wallet, 'confirmed'),
+          '查询钱包余额'
+        );
+        if (active) setBalance(lamports / LAMPORTS_PER_SOL);
+      } catch (e) {
+        if (active) console.warn('余额查询失败：', e);
+      }
+    }
+
+    updateBalance();
+    return () => { active = false; };
+  }, [wallet, connection]);
 
   async function uploadLogo(file) {
     if (!file) return;
@@ -459,7 +510,6 @@ function App() {
       setError('Logo 仅支持 JPG、PNG 或 WEBP 格式。');
       return;
     }
-
     if (file.size > 5 * 1024 * 1024) {
       setError('Logo 图片不能超过 5MB。');
       return;
@@ -476,16 +526,12 @@ function App() {
         'https://api.cloudinary.com/v1_1/gfvontqh/image/upload',
         {method: 'POST', body: formData}
       );
-
       const data = await response.json();
 
       if (!response.ok) {
         throw new Error(data.error?.message || '图片上传失败，请检查 Cloudinary 上传预设。');
       }
-
-      if (!data.secure_url) {
-        throw new Error('图片上传响应中没有返回图片地址。');
-      }
+      if (!data.secure_url) throw new Error('图片上传响应中没有返回图片地址。');
 
       setLogoUrl(data.secure_url);
     } catch (e) {
@@ -516,9 +562,7 @@ function App() {
     );
 
     formData.append(
-      'file',
-      jsonBlob,
-      `${symbol.trim().toLowerCase()}-metadata.json`
+      'file', jsonBlob, `${symbol.trim().toLowerCase()}-metadata.json`
     );
     formData.append('upload_preset', 'sollaunch_metadata');
 
@@ -526,16 +570,12 @@ function App() {
       'https://api.cloudinary.com/v1_1/gfvontqh/raw/upload',
       {method: 'POST', body: formData}
     );
-
     const data = await response.json();
 
     if (!response.ok) {
       throw new Error(data.error?.message || 'Metadata JSON 上传失败，请检查 sollaunch_metadata 上传预设。');
     }
-
-    if (!data.secure_url) {
-      throw new Error('Metadata 上传响应中没有返回文件地址。');
-    }
+    if (!data.secure_url) throw new Error('Metadata 上传响应中没有返回文件地址。');
 
     return data.secure_url;
   }
@@ -561,7 +601,7 @@ function App() {
       }
     };
 
-    const umi = createUmi(DEVNET_ENDPOINT)
+    const umi = createUmi(endpoint)
       .use(mplTokenMetadata())
       .use(walletAdapterIdentity(walletAdapter));
 
@@ -588,23 +628,15 @@ function App() {
 
     if (mintAuthority === 'revoke') {
       instructions.push(createSetAuthorityInstruction(
-        new PublicKey(mintAddress),
-        expectedWallet,
-        AuthorityType.MintTokens,
-        null,
-        [],
-        selectedProgramId
+        new PublicKey(mintAddress), expectedWallet,
+        AuthorityType.MintTokens, null, [], selectedProgramId
       ));
     }
 
     if (freezeAuthority === 'revoke') {
       instructions.push(createSetAuthorityInstruction(
-        new PublicKey(mintAddress),
-        expectedWallet,
-        AuthorityType.FreezeAccount,
-        null,
-        [],
-        selectedProgramId
+        new PublicKey(mintAddress), expectedWallet,
+        AuthorityType.FreezeAccount, null, [], selectedProgramId
       ));
     }
 
@@ -652,16 +684,14 @@ function App() {
     try {
       const provider = getProvider();
       const response = await provider.connect();
-
       setWallet(response.publicKey);
 
       const lamports = await rpcWithRetry(
         () => connection.getBalance(response.publicKey, 'confirmed'),
         '查询钱包余额'
       );
-
       setBalance(lamports / LAMPORTS_PER_SOL);
-      setStatus('钱包连接成功。历史扫描请在 My Tokens 页面手动启动。');
+      setStatus('钱包连接成功。请确认 Phantom 网络与网站选择的网络一致。');
     } catch (e) {
       setError(e.message || String(e));
     }
@@ -669,7 +699,6 @@ function App() {
 
   async function refreshBalance() {
     if (!wallet) return;
-
     try {
       const lamports = await rpcWithRetry(
         () => connection.getBalance(wallet, 'confirmed'),
@@ -685,28 +714,29 @@ function App() {
     try {
       await window.solana?.disconnect();
     } catch {}
-
     setWallet(null);
     setBalance(null);
   }
 
-  // 读取 Mint、权限、Metaplex Metadata 和 Metadata JSON
   async function inspectToken(record) {
     if (!record?.mint) return;
 
-    setCheckingMint(prev => ({...prev, [record.mint]: true}));
+    const recordCluster = record.cluster || 'devnet';
+    const conn = getConnection(recordCluster);
+    const key = recordKey(record);
+
+    setCheckingMint(prev => ({...prev, [key]: true}));
 
     try {
       const mintPubkey = new PublicKey(record.mint);
 
-      // 根据链上账户 owner 重新识别 Token Program，避免旧记录标准不准确
       const accountInfo = await rpcWithRetry(
-        () => connection.getAccountInfo(mintPubkey, 'confirmed'),
+        () => conn.getAccountInfo(mintPubkey, 'confirmed'),
         '识别 Token Program'
       );
 
       if (!accountInfo) {
-        throw new Error('Devnet 上找不到该 Mint 账户。');
+        throw new Error(`${NETWORKS[recordCluster].label} 上找不到该 Mint 账户。`);
       }
 
       let selectedProgramId;
@@ -723,17 +753,13 @@ function App() {
       }
 
       const mintInfo = await rpcWithRetry(
-        () => getMint(
-          connection,
-          mintPubkey,
-          'confirmed',
-          selectedProgramId
-        ),
+        () => getMint(conn, mintPubkey, 'confirmed', selectedProgramId),
         '查询 Mint 状态'
       );
 
       const details = {
         mint: record.mint,
+        cluster: recordCluster,
         supply: mintInfo.supply.toString(),
         decimals: mintInfo.decimals,
         mintAuthority: mintInfo.mintAuthority?.toBase58() || null,
@@ -745,9 +771,8 @@ function App() {
         error: null
       };
 
-      // Metadata 是可选信息：读取失败不影响 Mint 本身的有效性
       try {
-        const umi = createUmi(DEVNET_ENDPOINT).use(mplTokenMetadata());
+        const umi = createUmi(getEndpoint(recordCluster)).use(mplTokenMetadata());
 
         const asset = await rpcWithRetry(
           () => fetchDigitalAsset(umi, publicKey(record.mint)),
@@ -767,13 +792,10 @@ function App() {
         if (onchainMetadata.uri) {
           try {
             const response = await fetch(onchainMetadata.uri);
-
             if (!response.ok) {
               throw new Error(`Metadata JSON 请求失败：HTTP ${response.status}`);
             }
-
-            const json = await response.json();
-            details.metadataJson = readMetadataJson(json);
+            details.metadataJson = readMetadataJson(await response.json());
           } catch (e) {
             details.metadataError = e.message || String(e);
           }
@@ -782,10 +804,7 @@ function App() {
         details.metadataError = e.message || String(e);
       }
 
-      setChainDetails(prev => ({
-        ...prev,
-        [record.mint]: details
-      }));
+      setChainDetails(prev => ({...prev, [key]: details}));
 
       const json = details.metadataJson || {};
       const metadata = details.metadata || {};
@@ -804,7 +823,7 @@ function App() {
         rawSupply: details.supply,
         decimals: details.decimals,
         standard: selectedStandard,
-        cluster: 'devnet',
+        cluster: recordCluster,
         mintConfirmed: true,
         metadataCreated: Boolean(details.metadata),
         lastCheckedAt: details.checkedAt
@@ -815,26 +834,22 @@ function App() {
     } catch (e) {
       setChainDetails(prev => ({
         ...prev,
-        [record.mint]: {
+        [key]: {
           error: e.message || String(e),
+          cluster: recordCluster,
           checkedAt: new Date().toISOString()
         }
       }));
       throw e;
     } finally {
-      setCheckingMint(prev => ({
-        ...prev,
-        [record.mint]: false
-      }));
+      setCheckingMint(prev => ({...prev, [key]: false}));
     }
   }
 
-  // 手动导入：不要求连接钱包，不依赖历史扫描
   async function importToken() {
     if (importing) return;
 
     let mintAddress;
-
     try {
       mintAddress = new PublicKey(importMint.trim()).toBase58();
     } catch {
@@ -844,7 +859,7 @@ function App() {
 
     setImporting(true);
     setError('');
-    setStatus('正在验证 Devnet Mint 地址...');
+    setStatus(`正在验证 ${NETWORKS[cluster].label} Mint 地址...`);
 
     try {
       const mintPubkey = new PublicKey(mintAddress);
@@ -855,7 +870,7 @@ function App() {
       );
 
       if (!accountInfo) {
-        throw new Error('Devnet 上没有找到这个地址对应的账户，请确认网络和 Mint 地址。');
+        throw new Error(`${NETWORKS[cluster].label} 上没有找到该账户，请确认网络和 Mint 地址。`);
       }
 
       let selectedProgramId;
@@ -872,16 +887,13 @@ function App() {
       }
 
       const mintInfo = await rpcWithRetry(
-        () => getMint(
-          connection,
-          mintPubkey,
-          'confirmed',
-          selectedProgramId
-        ),
+        () => getMint(connection, mintPubkey, 'confirmed', selectedProgramId),
         '读取 Mint 数据'
       );
 
-      const existing = records.find(item => item.mint === mintAddress);
+      const existing = records.find(item =>
+        item.mint === mintAddress && (item.cluster || 'devnet') === cluster
+      );
 
       const record = {
         ...(existing || {}),
@@ -893,16 +905,13 @@ function App() {
         twitter: existing?.twitter || '',
         logoUrl: existing?.logoUrl || '',
         metadataUri: existing?.metadataUri || '',
-        supply: formatTokenAmount(
-          mintInfo.supply.toString(),
-          mintInfo.decimals
-        ),
+        supply: formatTokenAmount(mintInfo.supply.toString(), mintInfo.decimals),
         rawSupply: mintInfo.supply.toString(),
         decimals: mintInfo.decimals,
         standard: selectedStandard,
         mint: mintAddress,
         signature: existing?.signature || '',
-        cluster: 'devnet',
+        cluster,
         mintConfirmed: true,
         metadataCreated: existing?.metadataCreated || false,
         authoritiesHandled: false,
@@ -912,25 +921,14 @@ function App() {
         importedAt: new Date().toISOString()
       };
 
-      // 先保存有效 Mint，再尝试读取可选 Metadata
       saveRecord(record);
       setImportMint('');
-
-      setStatus(
-        existing
-          ? '该 Token 已存在，正在更新链上信息...'
-          : 'Mint 验证成功，正在恢复 Metadata...'
-      );
+      setStatus('Mint 验证成功，正在恢复 Metadata...');
 
       try {
         await inspectToken(record);
-        setStatus(
-          existing
-            ? 'Token 已更新，链上信息和 Metadata 已同步。'
-            : 'Token 导入成功，链上信息和 Metadata 已恢复。'
-        );
+        setStatus('Token 导入成功，链上信息和 Metadata 已恢复。');
       } catch (inspectError) {
-        // Mint 已验证并保存，Metadata/后续检查失败不回滚导入
         setStatus(
           'Mint 已成功导入。链上详情读取暂时失败：' +
           (inspectError.message || String(inspectError)) +
@@ -951,7 +949,8 @@ function App() {
       return;
     }
 
-    const details = chainDetails[record.mint];
+    const key = recordKey(record);
+    const details = chainDetails[key];
 
     if (!details || details.error) {
       setError('请先成功查询链上状态。');
@@ -959,30 +958,28 @@ function App() {
     }
 
     const authority = authorityType === 'mint'
-      ? details.mintAuthority
-      : details.freezeAuthority;
+      ? details.mintAuthority : details.freezeAuthority;
 
     if (!authority) {
       setError('该权限已经撤销，无需重复操作。');
       return;
     }
-
     if (authority !== wallet.toBase58()) {
       setError('当前连接钱包不是该权限的持有者，无法撤销。');
       return;
     }
 
     const confirmed = window.confirm(
-      authorityType === 'mint'
-        ? '确定永久撤销 Mint Authority 吗？撤销后将无法继续增发。此操作不可恢复。'
-        : '确定永久撤销 Freeze Authority 吗？撤销后将无法再冻结该 Token 的账户。此操作不可恢复。'
+      `${record.cluster === 'mainnet-beta' ? '主网' : 'Devnet'}：确定永久撤销 ${
+        authorityType === 'mint' ? 'Mint Authority' : 'Freeze Authority'
+      } 吗？此操作不可恢复。`
     );
-
     if (!confirmed) return;
 
     const provider = getProvider();
+    const conn = getConnection(record.cluster || 'devnet');
 
-    setAuthorityBusy(prev => ({...prev, [record.mint]: true}));
+    setAuthorityBusy(prev => ({...prev, [key]: true}));
     setError('');
     setStatus('正在准备权限撤销交易...');
 
@@ -990,22 +987,17 @@ function App() {
 
     try {
       const selectedProgramId = record.standard === '2022'
-        ? TOKEN_2022_PROGRAM_ID
-        : TOKEN_PROGRAM_ID;
+        ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
 
       const tx = new Transaction().add(createSetAuthorityInstruction(
         new PublicKey(record.mint),
         wallet,
         authorityType === 'mint'
-          ? AuthorityType.MintTokens
-          : AuthorityType.FreezeAccount,
-        null,
-        [],
-        selectedProgramId
+          ? AuthorityType.MintTokens : AuthorityType.FreezeAccount,
+        null, [], selectedProgramId
       ));
 
-      const latest = await getFreshBlockhash();
-
+      const latest = await getFreshBlockhash(conn);
       tx.feePayer = wallet;
       tx.recentBlockhash = latest.value.blockhash;
       tx.lastValidBlockHeight = latest.value.lastValidBlockHeight;
@@ -1016,14 +1008,14 @@ function App() {
       const signed = await provider.signTransaction(tx);
       checkWallet(provider, wallet);
 
-      signature = await connection.sendRawTransaction(signed.serialize(), {
+      signature = await conn.sendRawTransaction(signed.serialize(), {
         skipPreflight: false,
         preflightCommitment: 'confirmed',
         maxRetries: 5,
         minContextSlot: latest.context.slot
       });
 
-      const confirmation = await connection.confirmTransaction({
+      const confirmation = await conn.confirmTransaction({
         signature,
         blockhash: latest.value.blockhash,
         lastValidBlockHeight: latest.value.lastValidBlockHeight
@@ -1047,7 +1039,7 @@ function App() {
       );
       setStatus('');
     } finally {
-      setAuthorityBusy(prev => ({...prev, [record.mint]: false}));
+      setAuthorityBusy(prev => ({...prev, [key]: false}));
     }
   }
 
@@ -1063,21 +1055,17 @@ function App() {
       setError('请先连接 Phantom 钱包。');
       return;
     }
-
     if (!name.trim() || !symbol.trim()) {
       setError('请填写代币名称和简称。');
       return;
     }
-
     if (name.trim().length > 32 || symbol.trim().length > 10) {
       setError('代币名称最多 32 个字符，简称最多 10 个字符。');
       return;
     }
 
     for (const [label, value] of [
-      ['Website', website],
-      ['Telegram', telegram],
-      ['X', twitter]
+      ['Website', website], ['Telegram', telegram], ['X', twitter]
     ]) {
       if (value.trim() && !/^https?:\/\//i.test(value.trim())) {
         setError(`${label} 请填写以 http:// 或 https:// 开头的完整网址。`);
@@ -1091,7 +1079,6 @@ function App() {
     }
 
     const d = Number(decimals);
-
     if (!Number.isInteger(d) || d < 0 || d > 9) {
       setError('Decimals 请输入 0–9 的整数。');
       return;
@@ -1101,10 +1088,20 @@ function App() {
       setError('最小单位总量超过 SPL Token 支持范围。');
       return;
     }
-
     if (logoUploading) {
       setError('Logo 仍在上传，请等待上传完成。');
       return;
+    }
+
+    if (cluster === 'mainnet-beta') {
+      const confirmed = window.confirm(
+        '你正在 Solana Mainnet 正式主网上创建代币！\n\n' +
+        '这会消耗真实 SOL，包括账户租金和网络交易手续费。\n' +
+        '交易一旦上链通常不可逆，代币创建也不能简单撤销。\n\n' +
+        '请确认 Phantom 已切换到 Solana Mainnet，且当前钱包和余额正确。\n\n' +
+        '确定继续创建主网代币吗？'
+      );
+      if (!confirmed) return;
     }
 
     setBusy(true);
@@ -1118,17 +1115,18 @@ function App() {
 
     const expectedWallet = wallet;
     const selectedStandard = standard;
+    const selectedCluster = cluster;
+    const selectedEndpoint = endpoint;
+    const selectedConnection = connection;
 
     const selectedProgramId = selectedStandard === 'spl'
-      ? TOKEN_PROGRAM_ID
-      : TOKEN_2022_PROGRAM_ID;
+      ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID;
 
     try {
       const provider = getProvider();
       checkWallet(provider, expectedWallet);
 
       setStatus('正在上传代币 Metadata JSON...');
-
       const metadataUri = await uploadMetadataJson();
       metadataUriForRecovery = metadataUri;
 
@@ -1138,7 +1136,7 @@ function App() {
       mintKeypair = Keypair.generate();
 
       const rent = await rpcWithRetry(
-        () => getMinimumBalanceForRentExemptMint(connection),
+        () => getMinimumBalanceForRentExemptMint(selectedConnection),
         '查询 Mint 账户租金'
       );
 
@@ -1154,48 +1152,33 @@ function App() {
           programId: selectedProgramId
         }),
         createInitializeMintInstruction(
-          mintKeypair.publicKey,
-          d,
-          expectedWallet,
-          expectedWallet,
+          mintKeypair.publicKey, d, expectedWallet, expectedWallet,
           selectedProgramId
         )
       );
 
       const ata = await getAssociatedTokenAddress(
-        mintKeypair.publicKey,
-        expectedWallet,
-        false,
-        selectedProgramId
+        mintKeypair.publicKey, expectedWallet, false, selectedProgramId
       );
 
       tx.add(
         createAssociatedTokenAccountInstruction(
-          expectedWallet,
-          ata,
-          expectedWallet,
-          mintKeypair.publicKey,
-          selectedProgramId
+          expectedWallet, ata, expectedWallet,
+          mintKeypair.publicKey, selectedProgramId
         )
       );
 
       const rawSupply = BigInt(supply) * 10n ** BigInt(d);
 
       tx.add(createMintToInstruction(
-        mintKeypair.publicKey,
-        ata,
-        expectedWallet,
-        rawSupply,
-        [],
-        selectedProgramId
+        mintKeypair.publicKey, ata, expectedWallet,
+        rawSupply, [], selectedProgramId
       ));
 
-      const latest = await getFreshBlockhash();
-
+      const latest = await getFreshBlockhash(selectedConnection);
       tx.recentBlockhash = latest.value.blockhash;
       tx.lastValidBlockHeight = latest.value.lastValidBlockHeight;
       tx.feePayer = expectedWallet;
-
       tx.partialSign(mintKeypair);
 
       checkWallet(provider, expectedWallet);
@@ -1204,9 +1187,9 @@ function App() {
       const signed = await provider.signTransaction(tx);
       checkWallet(provider, expectedWallet);
 
-      setStatus('交易已签名，正在提交到 Solana Devnet...');
+      setStatus(`交易已签名，正在提交到 Solana ${NETWORKS[selectedCluster].label}...`);
 
-      const sig = await connection.sendRawTransaction(signed.serialize(), {
+      const sig = await selectedConnection.sendRawTransaction(signed.serialize(), {
         skipPreflight: false,
         preflightCommitment: 'confirmed',
         maxRetries: 5,
@@ -1214,10 +1197,9 @@ function App() {
       });
 
       mintSignature = sig;
+      setStatus('Mint 交易已提交，正在等待链上确认...');
 
-      setStatus('Mint 交易已提交，正在等待 Devnet 确认...');
-
-      const mintConfirmation = await connection.confirmTransaction({
+      const mintConfirmation = await selectedConnection.confirmTransaction({
         signature: sig,
         blockhash: latest.value.blockhash,
         lastValidBlockHeight: latest.value.lastValidBlockHeight
@@ -1232,30 +1214,44 @@ function App() {
       }
 
       mintConfirmed = true;
-
       setStatus('Mint 和初始代币已确认，正在写入链上 Metadata...');
 
       const metadataMint = mintKeypair.publicKey.toBase58();
-
       checkWallet(provider, expectedWallet);
 
-      await createOnchainMetadata(
-        metadataMint,
-        metadataUri,
-        d,
-        expectedWallet,
-        selectedProgramId
-      );
+      const walletAdapter = {
+        publicKey: provider.publicKey,
+        signTransaction: transaction => provider.signTransaction(transaction),
+        signAllTransactions: transactions =>
+          provider.signAllTransactions(transactions),
+        signMessage: async message => {
+          const signedMessage = await provider.signMessage(message);
+          return signedMessage.signature;
+        }
+      };
+
+      const umi = createUmi(selectedEndpoint)
+        .use(mplTokenMetadata())
+        .use(walletAdapterIdentity(walletAdapter));
+
+      await createV1(umi, {
+        mint: publicKey(metadataMint),
+        authority: umi.identity,
+        name: name.trim(),
+        symbol: symbol.trim(),
+        uri: metadataUri,
+        sellerFeeBasisPoints: percentAmount(0),
+        tokenStandard: TokenStandard.Fungible,
+        decimals: some(d),
+        splTokenProgram: publicKey(selectedProgramId.toBase58())
+      }).sendAndConfirm(umi);
 
       metadataCreated = true;
 
       if (mintAuthority === 'revoke' || freezeAuthority === 'revoke') {
         setStatus('Metadata 已写入，正在处理 Mint / Freeze Authority...');
-
         await revokeAuthorities(
-          metadataMint,
-          expectedWallet,
-          selectedProgramId
+          metadataMint, expectedWallet, selectedProgramId
         );
       }
 
@@ -1275,7 +1271,7 @@ function App() {
         standard: selectedStandard,
         mint: metadataMint,
         signature: mintSignature,
-        cluster,
+        cluster: selectedCluster,
         mintConfirmed: true,
         metadataCreated: true,
         authoritiesHandled: true,
@@ -1286,10 +1282,13 @@ function App() {
 
       saveRecord(record);
       setResult(record);
-
       setStatus('代币创建、初始铸造、链上 Metadata 和权限处理均已完成！');
 
-      await refreshBalance();
+      const lamports = await rpcWithRetry(
+        () => selectedConnection.getBalance(expectedWallet, 'confirmed'),
+        '刷新钱包余额'
+      );
+      setBalance(lamports / LAMPORTS_PER_SOL);
     } catch (e) {
       if (mintKeypair && mintSignature) {
         const partial = {
@@ -1306,7 +1305,7 @@ function App() {
           standard: selectedStandard,
           mint: mintKeypair.publicKey.toBase58(),
           signature: mintSignature,
-          cluster,
+          cluster: selectedCluster,
           mintConfirmed,
           metadataCreated,
           authoritiesHandled,
@@ -1346,8 +1345,24 @@ function App() {
 
         <div className="top-actions">
           <div className="network">
-            <span className="dot green"></span>
-            <span>Devnet</span>
+            <span className={`dot ${cluster === 'devnet' ? 'green' : ''}`}></span>
+            <select
+              aria-label="选择 Solana 网络"
+              value={cluster}
+              disabled={busy}
+              onChange={e => setNetwork(e.target.value)}
+              style={{
+                background: 'transparent',
+                color: 'inherit',
+                border: 'none',
+                fontWeight: 700,
+                cursor: 'pointer',
+                outline: 'none'
+              }}
+            >
+              <option value="devnet">Devnet</option>
+              <option value="mainnet-beta">Mainnet</option>
+            </select>
           </div>
 
           {wallet ? (
@@ -1372,18 +1387,26 @@ function App() {
           <h1>Create tokens.<br/><span>Make it on Solana.</span></h1>
 
           <p>
-            在 Solana Devnet 上创建你的 SPL Token 或 Token-2022。
+            在 Solana {NETWORKS[cluster].label} 上创建你的 SPL Token 或 Token-2022。
             无需编写智能合约，使用自己的钱包完成链上签名。
           </p>
 
           <div className="hero-stats">
             <div><b>2</b><small>Token Standards</small></div>
             <i></i>
-            <div><b>DEVNET</b><small>Network</small></div>
+            <div><b>{cluster === 'devnet' ? 'DEVNET' : 'MAINNET'}</b><small>Network</small></div>
             <i></i>
             <div><b>100%</b><small>Wallet Signed</small></div>
           </div>
         </section>
+
+        {cluster === 'mainnet-beta' && (
+          <div className="notice error" style={{marginBottom: 16}}>
+            <AlertTriangle size={17}/>
+            当前为 Solana Mainnet 正式主网。交易会消耗真实 SOL，且上链操作通常不可逆。
+            请确认 Phantom 也已切换到 Solana Mainnet。
+          </div>
+        )}
 
         <div className="workspace">
           <aside className="sidebar">
@@ -1399,12 +1422,15 @@ function App() {
               onClick={() => setTab('tokens')}
             >
               <Coins size={17}/> My Tokens
-              <span className="count">{records.length}</span>
+              <span className="count">{visibleRecords.length}</span>
             </button>
 
             <div className="side-bottom">
               <ShieldCheck size={17}/>
-              <span>Non-custodial<br/><small>Your keys stay yours</small></span>
+              <span>
+                Non-custodial
+                <br/><small>Your keys stay yours</small>
+              </span>
             </div>
           </aside>
 
@@ -1576,8 +1602,14 @@ function App() {
                   </div>
 
                   <div className="fee">
-                    <span>Network</span><b>Solana Devnet</b>
+                    <span>Network</span><b>Solana {NETWORKS[cluster].label}</b>
                     <span>Platform fee</span><b>0 SOL</b>
+                    {balance !== null && (
+                      <>
+                        <span>Wallet balance</span>
+                        <b>{balance.toFixed(4)} SOL</b>
+                      </>
+                    )}
                   </div>
 
                   <button className="submit" disabled={busy || logoUploading}>
@@ -1602,6 +1634,11 @@ function App() {
                         : result.metadataCreated
                           ? 'Metadata 已写入，但权限处理未全部完成'
                           : 'Token 创建流程尚未全部完成'}
+                    </div>
+
+                    <div className="result-row">
+                      <span>Network</span>
+                      <b>{NETWORKS[result.cluster]?.label || result.cluster}</b>
                     </div>
 
                     <div className="result-row">
@@ -1640,19 +1677,17 @@ function App() {
                   <div>
                     <div className="eyebrow">YOUR DEPLOYMENTS</div>
                     <h2>My Tokens</h2>
-                    <p>导入、恢复并检查 Devnet 链上 Mint、权限和 Metaplex Metadata。</p>
+                    <p>导入、恢复并检查当前网络的链上 Mint、权限和 Metaplex Metadata。</p>
                   </div>
                 </div>
 
                 <div style={{
                   border: '1px solid rgba(145,120,200,0.25)',
-                  borderRadius: 12,
-                  padding: 14,
-                  marginBottom: 16
+                  borderRadius: 12, padding: 14, marginBottom: 16
                 }}>
-                  <b>手动导入 Token</b>
+                  <b>手动导入 Token（{NETWORKS[cluster].label}）</b>
                   <p className="hint">
-                    输入 Devnet Mint 地址即可导入。导入不需要连接 Phantom 钱包，也不会发起交易。
+                    输入当前网络的 Mint 地址即可导入。导入不需要连接 Phantom 钱包，也不会发起交易。
                   </p>
                   <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
                     <input
@@ -1692,17 +1727,17 @@ function App() {
                   </button>
 
                   <button type="button"
-                    disabled={records.length === 0 || importing}
+                    disabled={visibleRecords.length === 0 || importing}
                     onClick={async () => {
-                      for (let i = 0; i < records.length; i++) {
+                      for (let i = 0; i < visibleRecords.length; i++) {
                         try {
-                          await inspectToken(records[i]);
+                          await inspectToken(visibleRecords[i]);
                         } catch (e) {
-                          console.warn('Token 检查失败：', records[i].mint, e);
+                          console.warn('Token 检查失败：', visibleRecords[i].mint, e);
                         }
-                        if (i < records.length - 1) await sleep(1000);
+                        if (i < visibleRecords.length - 1) await sleep(1000);
                       }
-                      setStatus('全部 Token 检查任务已结束。');
+                      setStatus('当前网络全部 Token 检查任务已结束。');
                     }}>
                     <RefreshCw size={15}/> 检查全部 Token
                   </button>
@@ -1724,18 +1759,19 @@ function App() {
                   <div className="notice success">{scanProgress}</div>
                 )}
 
-                {records.length === 0 ? (
+                {visibleRecords.length === 0 ? (
                   <div className="empty">
                     <Coins size={32}/>
-                    <b>No tokens yet</b>
-                    <span>可以使用上方 Mint 地址导入功能恢复代币。</span>
+                    <b>No tokens on {NETWORKS[cluster].label}</b>
+                    <span>可以使用上方 Mint 地址导入当前网络的代币。</span>
                   </div>
                 ) : (
                   <div className="records">
-                    {records.map((r, i) => {
-                      const detail = chainDetails[r.mint];
-                      const checking = checkingMint[r.mint];
-                      const processing = authorityBusy[r.mint];
+                    {visibleRecords.map((r, i) => {
+                      const key = recordKey(r);
+                      const detail = chainDetails[key];
+                      const checking = checkingMint[key];
+                      const processing = authorityBusy[key];
 
                       const mintOwned = Boolean(
                         detail?.mintAuthority &&
@@ -1753,7 +1789,7 @@ function App() {
                       const displayImage = json?.image || r.logoUrl;
 
                       return (
-                        <div className="record" key={r.mint || r.signature || i}
+                        <div className="record" key={key || r.signature || i}
                           style={{alignItems: 'flex-start', flexWrap: 'wrap'}}>
                           {displayImage ? (
                             <img src={displayImage} alt="" style={{
@@ -1766,7 +1802,7 @@ function App() {
 
                             <span>
                               {r.standard === 'spl' ? 'SPL Token' : 'Token-2022'}
-                              {' · '}{r.cluster || 'devnet'}{' · '}
+                              {' · '}{NETWORKS[r.cluster || 'devnet']?.label || r.cluster}{' · '}
                               {r.createdAt ? new Date(r.createdAt).toLocaleString() : '创建时间未知'}
                             </span>
 
