@@ -1,0 +1,21 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.secret
+keypair*.json
+wallet*.json
+
+# Sensitive files and generated files
+node_modules
+dist
+.env
+.env.*
+*.pem
+*.key
+*.secret
+keypair*.json
+wallet*.json
