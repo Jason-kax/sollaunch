@@ -31,7 +31,7 @@ const NETWORKS = {
   },
 'mainnet-beta': {
   label: 'Mainnet',
-  endpoint: '/api/solana',
+  endpoint: `${window.location.origin}/api/solana`,
   explorer: 'mainnet-beta'
 }
 };

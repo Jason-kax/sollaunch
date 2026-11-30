@@ -19,3 +19,5 @@ dist
 *.secret
 keypair*.json
 wallet*.json
+.vercel
+.env*
